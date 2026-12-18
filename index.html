@@ -3981,11 +3981,28 @@
         let syncStarted = false;
         const pending = new Map();
         const remoteWasEmpty = new Set();
+        // Realtime Database treats an empty object as a missing node (null).
+        // Store an explicit marker so deleting the last item stays deleted after reload.
+        const EMPTY_MARKER = "__schoollink_empty_collection_v1__";
+        function encodeForFirebase(value) {
+          if (Array.isArray(value) && value.length === 0) {
+            return { [EMPTY_MARKER]: "array" };
+          }
+          if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0) {
+            return { [EMPTY_MARKER]: "object" };
+          }
+          return value;
+        }
+        function decodeFromFirebase(value) {
+          if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && value[EMPTY_MARKER] === "array") return [];
+          if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && value[EMPTY_MARKER] === "object") return {};
+          return value;
+        }
         window.SL_SYNC = {
           save(name, value) {
             if (!Object.prototype.hasOwnProperty.call(localKeys, name)) return;
             if (!ready) { pending.set(name, value); return; }
-            set(ref(db, "schoollink/" + name), value).catch(err => {
+            set(ref(db, "schoollink/" + name), encodeForFirebase(value)).catch(err => {
               console.error("Firebase save error:", err);
               window.dispatchEvent(new CustomEvent("schoollink-firebase-error", { detail: err }));
             });
@@ -4001,8 +4018,8 @@
           };
           Object.entries(localKeys).forEach(([name, key]) => {
             onValue(ref(db, "schoollink/" + name), snapshot => {
-              const remote = snapshot.val();
-              if (remote === null) {
+              const rawRemote = snapshot.val();
+              if (rawRemote === null) {
                 remoteWasEmpty.add(name);
                 let local = null;
                 try { local = JSON.parse(localStorage.getItem(key) || "null"); } catch (_) {}
@@ -4014,6 +4031,7 @@
                 }
               } else {
                 remoteWasEmpty.delete(name);
+                const remote = decodeFromFirebase(rawRemote);
                 localStorage.setItem(key, JSON.stringify(remote));
                 refresh();
               }
