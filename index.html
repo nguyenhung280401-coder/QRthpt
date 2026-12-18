@@ -3952,6 +3952,7 @@
     <!-- SCHOOLLINK Firebase Realtime Database sync -->
     <script type="module">
       import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+      import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
       import { getDatabase, ref, set, onValue } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js";
 
       const firebaseConfig = {
@@ -3967,6 +3968,7 @@
 
       try {
         const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
         const db = getDatabase(app);
         const localKeys = {
           posts: "schoollink_posts_v3",
@@ -3976,9 +3978,12 @@
           customQrs: "schoollink_custom_qr_v1"
         };
         let ready = false;
+        let syncStarted = false;
         const pending = new Map();
+        const remoteWasEmpty = new Set();
         window.SL_SYNC = {
           save(name, value) {
+            if (!Object.prototype.hasOwnProperty.call(localKeys, name)) return;
             if (!ready) { pending.set(name, value); return; }
             set(ref(db, "schoollink/" + name), value).catch(err => {
               console.error("Firebase save error:", err);
@@ -3987,33 +3992,55 @@
           }
         };
 
-        let initialLoads = 0;
-        const refresh = () => {
-          if (typeof window.schoollinkRefresh === "function") window.schoollinkRefresh();
-        };
-        Object.entries(localKeys).forEach(([name, key]) => {
-          onValue(ref(db, "schoollink/" + name), snapshot => {
-            const remote = snapshot.val();
-            if (remote === null) {
-              let local = null;
-              try { local = JSON.parse(localStorage.getItem(key) || "null"); } catch (_) {}
-              if (local !== null) set(ref(db, "schoollink/" + name), local).catch(console.error);
-            } else {
-              localStorage.setItem(key, JSON.stringify(remote));
-              refresh();
-            }
-            initialLoads++;
-            if (initialLoads === Object.keys(localKeys).length) {
-              ready = true;
-              for (const [keyName, value] of pending) window.SL_SYNC.save(keyName, value);
-              pending.clear();
-            }
-          }, error => {
-            console.error("Firebase read error:", error);
-            window.dispatchEvent(new CustomEvent("schoollink-firebase-error", { detail: error }));
+        function startRealtimeSync() {
+          if (syncStarted) return;
+          syncStarted = true;
+          let initialLoads = 0;
+          const refresh = () => {
+            if (typeof window.schoollinkRefresh === "function") window.schoollinkRefresh();
+          };
+          Object.entries(localKeys).forEach(([name, key]) => {
+            onValue(ref(db, "schoollink/" + name), snapshot => {
+              const remote = snapshot.val();
+              if (remote === null) {
+                remoteWasEmpty.add(name);
+                let local = null;
+                try { local = JSON.parse(localStorage.getItem(key) || "null"); } catch (_) {}
+                if (local !== null) {
+                  set(ref(db, "schoollink/" + name), local).catch(err => {
+                    console.error("Firebase initial upload error:", err);
+                    window.dispatchEvent(new CustomEvent("schoollink-firebase-error", { detail: err }));
+                  });
+                }
+              } else {
+                remoteWasEmpty.delete(name);
+                localStorage.setItem(key, JSON.stringify(remote));
+                refresh();
+              }
+              initialLoads++;
+              if (initialLoads === Object.keys(localKeys).length) {
+                ready = true;
+                // Only flush pre-sync changes for paths that were empty remotely.
+                for (const [keyName, value] of pending) {
+                  if (remoteWasEmpty.has(keyName)) window.SL_SYNC.save(keyName, value);
+                }
+                pending.clear();
+                window.dispatchEvent(new Event("schoollink-firebase-ready"));
+              }
+            }, error => {
+              console.error("Firebase read error:", error);
+              window.dispatchEvent(new CustomEvent("schoollink-firebase-error", { detail: error }));
+            });
           });
-        });
-        window.dispatchEvent(new Event("schoollink-firebase-ready"));
+        }
+
+        // Authenticate each browser/device silently; users do not see a login screen.
+        if (auth.currentUser) {
+          startRealtimeSync();
+        } else {
+          await signInAnonymously(auth);
+          startRealtimeSync();
+        }
       } catch (error) {
         console.error("Firebase initialization failed:", error);
         window.dispatchEvent(new CustomEvent("schoollink-firebase-error", { detail: error }));
